@@ -76,7 +76,7 @@ OpenXmlHelpers.RegisterFontMappings(new Dictionary<string, string>
 | Image cropping (srcRect) | ✅ | — |
 | Headers and footers | ✅ | — |
 | Hyperlinks | ✅ | — |
-| VML textboxes | ✅ | — |
+| Text boxes (DrawingML and VML) | ✅ | — |
 | Emoji | ✅ | — |
 | Tab stops | ✅ | — |
 | Merged cells | ✅ | ✅ |
@@ -100,6 +100,7 @@ OpenXmlHelpers.RegisterFontMappings(new Dictionary<string, string>
 - **Character spacing**: condensed spacing is not applied to space characters, because converter-generated documents use it to encode line breaks; letters may therefore wrap slightly differently from Word.
 - **Color emoji**: Only monochrome emoji glyphs (Noto Emoji) are rendered; color emoji (COLR/CPAL) is not supported.
 - **Tight and through wrapping** use the picture's bounding box, like square wrapping; text never follows the picture's outline.
+- **Text boxes**: rotated or vertical text, theme-colored fills and outlines, and VML text boxes in headers and footers are not rendered as such.
 - **Metafiles (EMF, WMF)**: only the raster picture embedded in the metafile is rendered; vector-only metafiles need Windows, where GDI+ converts them.
 - **Bidirectional text**: right-to-left runs are reordered per line with a simplified algorithm; nested embeddings and bracket mirroring are not handled.
 - **Complex layouts**: Very complex Office features (advanced VML, SmartArt, charts) may not be reproduced exactly.

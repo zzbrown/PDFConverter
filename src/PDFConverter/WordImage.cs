@@ -52,6 +52,9 @@ internal static class WordImageExtractor
         {
             foundDrawingMl = true;
 
+            // Pictures inside a text box belong to the box's own paragraphs.
+            if (blip.Ancestors().TakeWhile(a => a != scope).Any(a => a.LocalName == "txbxContent")) continue;
+
             var relationshipId = blip.Embed?.Value ?? blip.Link?.Value;
             if (string.IsNullOrEmpty(relationshipId)) continue;
 
@@ -130,16 +133,18 @@ internal static class WordImageExtractor
 
     // A shape inside a group is placed in the group's own coordinate space; each enclosing group
     // maps its child box (chOff/chExt) onto its own box (off/ext), so the transforms compose outward.
-    static (long X, long Y, long Cx, long Cy)? ResolveGroupPlacement(A.Blip blip)
+    internal static (long X, long Y, long Cx, long Cy)? ResolveGroupPlacement(OpenXmlElement element)
     {
-        var shape = blip.Ancestors().FirstOrDefault(a => a.LocalName is "pic" or "wsp");
+        var shape = element.LocalName is "pic" or "wsp"
+            ? element
+            : element.Ancestors().FirstOrDefault(a => a.LocalName is "pic" or "wsp");
         var transform = shape?.Descendants().FirstOrDefault(d => d.LocalName == "xfrm");
         if (transform == null) return null;
 
         var (x, y, cx, cy) = Box(transform);
         if (cx <= 0 || cy <= 0) return null;
 
-        foreach (var group in blip.Ancestors().Where(a => a.LocalName is "wgp" or "grpSp"))
+        foreach (var group in element.Ancestors().Where(a => a.LocalName is "wgp" or "grpSp"))
         {
             var groupTransform = group.ChildElements
                 .FirstOrDefault(c => c.LocalName == "grpSpPr")
@@ -176,7 +181,7 @@ internal static class WordImageExtractor
         return Units.TryParseDouble(Attribute(element, attribute), out var value) ? value : 0;
     }
 
-    static (string? RelativeFrom, long? Offset) ReadPosition(OpenXmlElement frame, string localName)
+    internal static (string? RelativeFrom, long? Offset) ReadPosition(OpenXmlElement frame, string localName)
     {
         var position = frame.Descendants().FirstOrDefault(d => d.LocalName == localName);
         if (position == null) return (null, null);
@@ -212,17 +217,17 @@ internal static class WordImageExtractor
         }
     }
 
-    static double Distance(OpenXmlElement frame, string attribute) =>
+    internal static double Distance(OpenXmlElement frame, string attribute) =>
         ParseLong(Attribute(frame, attribute)) is { } emu ? Units.EmuToPoints(emu) : 0;
 
-    static bool IsInsideGroupShape(OpenXmlElement element) =>
+    internal static bool IsInsideGroupShape(OpenXmlElement element) =>
         element.Ancestors().Any(a => a.LocalName is "wgp" or "wGrp" or "grpSp");
 
-    static string? Attribute(OpenXmlElement? element, string localName) =>
+    internal static string? Attribute(OpenXmlElement? element, string localName) =>
         element?.GetAttributes().FirstOrDefault(a =>
             string.Equals(a.LocalName, localName, StringComparison.OrdinalIgnoreCase)).Value;
 
-    static long? ParseLong(string? text) => Units.TryParseLong(text, out var value) ? value : null;
+    internal static long? ParseLong(string? text) => Units.TryParseLong(text, out var value) ? value : null;
 
     static int ParseInt(string? text) => Units.TryParseInt(text, out var value) ? value : 0;
 }

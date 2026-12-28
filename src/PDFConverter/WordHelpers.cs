@@ -214,7 +214,8 @@ internal static class WordHelpers
         var layers = new List<W.RunProperties?>
         {
             cache?.DocDefaultsRunProperties,
-            cache?.GetStyleRunPropertiesOrNull(paragraph?.ParagraphProperties?.ParagraphStyleId?.Val?.Value),
+            paragraph == null ? null : cache?.GetStyleRunPropertiesOrNull(
+                paragraph.ParagraphProperties?.ParagraphStyleId?.Val?.Value ?? cache.DefaultParagraphStyleId),
             cache?.GetStyleRunPropertiesOrNull(direct?.RunStyle?.Val?.Value),
             direct,
         };
@@ -264,6 +265,15 @@ internal static class WordHelpers
             MapUnderline(underline?.Val?.Value), verticalAlignment, allCaps,
             doubleStrike ? StrikeStyle.Double : strike ? StrikeStyle.Single : StrikeStyle.None,
             highlight, hidden, letterSpacing, widthScale);
+    }
+
+    /// <summary>Formatting of the paragraph mark, which gives an empty paragraph its height.</summary>
+    public static RunFormat ResolveParagraphMarkFormatting(MainDocumentPart? mainPart, W.Paragraph paragraph)
+    {
+        var properties = new W.RunProperties();
+        foreach (var child in paragraph.ParagraphProperties?.ParagraphMarkRunProperties?.ChildElements ?? [])
+            properties.AppendChild(child.CloneNode(true));
+        return ResolveRunFormatting(mainPart, new W.Run(properties), paragraph);
     }
 
     static string? HighlightColor(string? name) => name?.ToLowerInvariant() switch

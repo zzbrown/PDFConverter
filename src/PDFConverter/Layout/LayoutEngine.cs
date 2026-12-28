@@ -5,6 +5,7 @@ namespace PDFConverter.Layout;
 internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
 {
     readonly TextMeasurer _measurer = new(fonts);
+    readonly Dictionary<HeaderFooter, double> _headerFooterHeights = [];
 
     public void Dispose() => _measurer.Dispose();
     int _totalPagesHint = 1;
@@ -15,6 +16,7 @@ internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
         public required double X;
         public required double Width;
         public required List<DrawOp> Ops;
+        public List<DrawOp> Behind = [];
         public double Y;
         public double Bottom = double.MaxValue;
         public bool Paginated;
@@ -56,6 +58,7 @@ internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
     {
         Paragraph paragraph => paragraph.Inlines.Any(i => i is FieldRun),
         Table table => table.Rows.SelectMany(r => r.Cells).Any(c => c != null && c.Blocks.Any(ContainsFields)),
+        FloatingBlock { TextBox: { } box } => box.Blocks.Any(ContainsFields),
         _ => false,
     };
 
@@ -82,7 +85,7 @@ internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
         return pages;
     }
 
-    static void StartPage(Flow flow)
+    void StartPage(Flow flow)
     {
         var section = flow.Section;
         var page = new Page(section, section.PageWidth, section.PageHeight)
@@ -98,12 +101,38 @@ internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
         flow.Pages!.Add(page);
         flow.Page = page;
         flow.Ops = page.Body;
-        flow.Y = section.TopMargin;
-        flow.Bottom = section.PageHeight - section.BottomMargin;
+        (flow.Y, flow.Bottom) = BodyBounds(section, page.IsFirstOfSection, flow.PageNumber);
         flow.PageIsEmpty = true;
         flow.AtExplicitStart = false;
         flow.Exclusions.Clear();
     }
+
+    // A header taller than the top margin pushes the body down, and a tall footer pushes it up.
+    (double Top, double Bottom) BodyBounds(Section section, bool firstOfSection, int pageNumber)
+    {
+        var header = HeaderFor(section, firstOfSection, pageNumber);
+        var footer = FooterFor(section, firstOfSection, pageNumber);
+        var top = header.IsEmpty
+            ? section.TopMargin
+            : Math.Max(section.TopMargin, section.HeaderDistance + HeightOf(header, section));
+        var bottom = section.PageHeight - (footer.IsEmpty
+            ? section.BottomMargin
+            : Math.Max(section.BottomMargin, section.FooterDistance + HeightOf(footer, section)));
+
+        return bottom - top >= MinimumBodyHeight
+            ? (top, bottom)
+            : (section.TopMargin, section.PageHeight - section.BottomMargin);
+    }
+
+    double HeightOf(HeaderFooter container, Section section)
+    {
+        if (!_headerFooterHeights.TryGetValue(container, out var height))
+            _headerFooterHeights[container] = height =
+                LayoutUnpaginated(container.Blocks, section.ContentWidth, section, (section.LeftMargin, 0)).Height;
+        return height;
+    }
+
+    const double MinimumBodyHeight = 36;
 
     readonly record struct Exclusion(double Left, double Top, double Right, double Bottom, WrapSide Side);
 
@@ -288,42 +317,103 @@ internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
     void LayoutFloating(FloatingBlock floating, Flow flow)
     {
         var section = flow.Section;
-        double x, y;
-        if (flow.Origin is { } origin)
-        {
-            x = (floating.RelativeHorizontal == RelativeHorizontal.Page ? 0 : section.LeftMargin) + floating.Left - origin.X;
-            y = floating.RelativeVertical switch
-            {
-                RelativeVertical.Page => floating.Top - origin.Y,
-                RelativeVertical.Margin => section.TopMargin + floating.Top - origin.Y,
-                _ => flow.Y + floating.Top,
-            };
-        }
-        else
-        {
-            x = flow.X + floating.Left;
-            y = flow.Y + floating.Top;
-        }
+        var textBox = floating.TextBox;
+        var content = textBox == null
+            ? default
+            : LayoutUnpaginated(textBox.Blocks,
+                Math.Max(floating.Width - textBox.PaddingLeft - textBox.PaddingRight, 1), pageNumber: flow.PageNumber);
+        var height = textBox is { FitsContent: true }
+            ? content.Height + textBox.PaddingTop + textBox.PaddingBottom
+            : floating.Height;
+        var (x, y) = PlaceFloating(floating, height, flow);
+        var ops = !floating.BehindText ? flow.Ops : flow.Page?.Background ?? flow.Behind;
 
         if (floating.Image != null)
         {
-            flow.Ops.Add(new ImageOp(floating.Image, x, y, floating.Width, floating.Height));
+            ops.Add(new ImageOp(floating.Image, x, y, floating.Width, height));
             if (floating.Url != null)
-                flow.Ops.Add(new LinkOp(x, y, floating.Width, floating.Height, floating.Url));
-            if (floating.WrapSide != WrapSide.None && flow.Paginated)
-                flow.Exclusions.Add(new Exclusion(x - floating.DistanceLeft, y - floating.DistanceTop,
-                    x + floating.Width + floating.DistanceRight, y + floating.Height + floating.DistanceBottom, floating.WrapSide));
+                ops.Add(new LinkOp(x, y, floating.Width, height, floating.Url));
+        }
+        else if (textBox != null)
+        {
+            DrawTextBox(textBox, content.Ops, content.Height, x, y, floating.Width, height, ops);
         }
         else if (floating.LineColor is { } color && floating.LineWidth > 0)
         {
-            flow.Ops.Add(new LineOp(x, y, x + floating.Width, y, floating.LineWidth, color));
+            ops.Add(new LineOp(x, y, x + floating.Width, y, floating.LineWidth, color));
         }
 
+        if (floating.WrapSide != WrapSide.None && flow.Origin != null)
+            flow.Exclusions.Add(new Exclusion(x - floating.DistanceLeft, y - floating.DistanceTop,
+                x + floating.Width + floating.DistanceRight, y + height + floating.DistanceBottom, floating.WrapSide));
+
         if (!floating.ReservesSpace) return;
-        var reserved = Math.Max(floating.Top, 0) + floating.Height;
+        var reserved = Math.Max(floating.Top, 0) + height;
         flow.EnsureRoom(reserved);
         flow.Y += reserved;
         flow.PageIsEmpty = false;
+    }
+
+    // Page and margin references are page coordinates; the flow's origin converts them to its own.
+    // Without an origin (table cells, text boxes) the flow itself is the only reference available.
+    static (double X, double Y) PlaceFloating(FloatingBlock floating, double height, Flow flow)
+    {
+        var section = flow.Section;
+        var (left, areaWidth) = (flow.X, flow.Width);
+        double? top = null;
+        double areaHeight = 0;
+
+        if (flow.Origin is { } origin)
+        {
+            (left, areaWidth) = floating.RelativeHorizontal == RelativeHorizontal.Page
+                ? (-origin.X, section.PageWidth)
+                : (section.LeftMargin - origin.X, section.ContentWidth);
+            (top, areaHeight) = floating.RelativeVertical switch
+            {
+                RelativeVertical.Page => (-origin.Y, section.PageHeight),
+                RelativeVertical.Margin => (section.TopMargin - origin.Y,
+                    section.PageHeight - section.TopMargin - section.BottomMargin),
+                _ => ((double?)null, 0.0),
+            };
+        }
+
+        var x = left + floating.HorizontalAlignment switch
+        {
+            null => floating.Left,
+            ParagraphAlignment.Center => (areaWidth - floating.Width) / 2,
+            ParagraphAlignment.Right => areaWidth - floating.Width,
+            _ => 0,
+        };
+        if (top is not { } areaTop) return (x, flow.Y + floating.Top);
+
+        var y = areaTop + floating.VerticalAlignment switch
+        {
+            null => floating.Top,
+            VerticalAlignment.Center => (areaHeight - height) / 2,
+            VerticalAlignment.Bottom => areaHeight - height,
+            _ => 0,
+        };
+        return (x, y);
+    }
+
+    static void DrawTextBox(TextBox box, List<DrawOp> content, double contentHeight, double x, double y,
+        double width, double height, List<DrawOp> ops)
+    {
+        if (box.Fill is { } fill) ops.Add(new FillRectOp(x, y, width, height, fill));
+
+        Edge(box.Outline, x, y, x + width, y, ops);
+        Edge(box.Outline, x, y + height, x + width, y + height, ops);
+        Edge(box.Outline, x, y, x, y + height, ops);
+        Edge(box.Outline, x + width, y, x + width, y + height, ops);
+
+        var slack = Math.Max(0, height - box.PaddingTop - box.PaddingBottom - contentHeight);
+        var offset = box.ContentAlignment switch
+        {
+            VerticalAlignment.Center => slack / 2,
+            VerticalAlignment.Bottom => slack,
+            _ => 0,
+        };
+        ops.AddRange(DrawOps.Translate(content, x + box.PaddingLeft, y + box.PaddingTop + offset));
     }
 
     sealed class CellMeasure
@@ -539,7 +629,7 @@ internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
             Origin = origin,
         };
         LayoutBlocksWithPage(blocks, flow, pageNumber);
-        return (flow.Ops, flow.Y);
+        return ([.. flow.Behind, .. flow.Ops], flow.Y);
     }
 
     void LayoutBlocksWithPage(List<Block> blocks, Flow flow, int pageNumber)
@@ -565,8 +655,7 @@ internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
             var section = page.Section;
             var pageNumber = i + 1;
 
-            var header = Select(section, page.IsFirstOfSection, pageNumber,
-                section.FirstPageHeader, section.EvenPageHeader, section.PrimaryHeader);
+            var header = HeaderFor(section, page.IsFirstOfSection, pageNumber);
             if (!header.IsEmpty)
             {
                 var (ops, _) = LayoutUnpaginated(header.Blocks, section.ContentWidth, section,
@@ -574,16 +663,24 @@ internal sealed class LayoutEngine(FontRegistry fonts) : IDisposable
                 page.Overlay.AddRange(DrawOps.Translate(ops, section.LeftMargin, section.HeaderDistance));
             }
 
-            var footer = Select(section, page.IsFirstOfSection, pageNumber,
-                section.FirstPageFooter, section.EvenPageFooter, section.PrimaryFooter);
+            var footer = FooterFor(section, page.IsFirstOfSection, pageNumber);
             if (!footer.IsEmpty)
             {
-                var (ops, height) = LayoutUnpaginated(footer.Blocks, section.ContentWidth, section, null, pageNumber);
-                var top = section.PageHeight - section.FooterDistance - height;
+                var top = section.PageHeight - section.FooterDistance - HeightOf(footer, section);
+                var (ops, _) = LayoutUnpaginated(footer.Blocks, section.ContentWidth, section,
+                    (section.LeftMargin, top), pageNumber);
                 page.Overlay.AddRange(DrawOps.Translate(ops, section.LeftMargin, top));
             }
         }
     }
+
+    static HeaderFooter HeaderFor(Section section, bool firstOfSection, int pageNumber) =>
+        Select(section, firstOfSection, pageNumber,
+            section.FirstPageHeader, section.EvenPageHeader, section.PrimaryHeader);
+
+    static HeaderFooter FooterFor(Section section, bool firstOfSection, int pageNumber) =>
+        Select(section, firstOfSection, pageNumber,
+            section.FirstPageFooter, section.EvenPageFooter, section.PrimaryFooter);
 
     static HeaderFooter Select(Section section, bool firstOfSection, int pageNumber,
         HeaderFooter first, HeaderFooter even, HeaderFooter primary)

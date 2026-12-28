@@ -210,6 +210,30 @@ internal sealed class FloatingBlock : Block
     public double DistanceBottom { get; init; }
     public double DistanceLeft { get; init; }
     public double DistanceRight { get; init; }
+
+    /// <summary>Aligns the block within its horizontal reference area; <see cref="Left"/> applies when null.</summary>
+    public ParagraphAlignment? HorizontalAlignment { get; init; }
+
+    /// <summary>Aligns the block within its vertical reference area; <see cref="Top"/> applies when null.</summary>
+    public VerticalAlignment? VerticalAlignment { get; init; }
+
+    public bool BehindText { get; init; }
+    public TextBox? TextBox { get; init; }
+}
+
+internal sealed class TextBox
+{
+    public List<Block> Blocks { get; } = [];
+    public double PaddingLeft { get; init; }
+    public double PaddingTop { get; init; }
+    public double PaddingRight { get; init; }
+    public double PaddingBottom { get; init; }
+    public SKColor? Fill { get; init; }
+    public BorderEdge? Outline { get; init; }
+    public VerticalAlignment ContentAlignment { get; init; }
+
+    /// <summary>The box takes the height of its content instead of the height stored in the drawing.</summary>
+    public bool FitsContent { get; init; }
 }
 
 internal sealed class HeaderFooter

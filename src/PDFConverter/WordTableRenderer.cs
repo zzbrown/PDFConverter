@@ -8,9 +8,12 @@ internal static class WordTableRenderer
 {
     public static void RenderTable(WordRenderContext ctx, Section section, W.Table table)
     {
-        var built = Build(ctx, table, section.ContentWidth, topLevel: true);
+        var built = BuildTable(ctx, table, section.ContentWidth);
         if (built != null) section.Blocks.Add(built);
     }
+
+    public static Table? BuildTable(WordRenderContext ctx, W.Table table, double availableWidth) =>
+        Build(ctx, table, availableWidth, topLevel: true);
 
     public static void RenderNestedTable(WordRenderContext ctx, W.Table table, TableCell parentCell, double parentWidth)
     {
@@ -23,14 +26,17 @@ internal static class WordTableRenderer
         var rows = table.Elements<W.TableRow>().ToList();
         if (rows.Count == 0) return null;
 
-        var layout = TableLayout.Measure(table, rows, availableWidth);
+        var tblPr = table.GetFirstChild<W.TableProperties>();
+        var indent = topLevel ? Units.TwipsToPoints(tblPr?.TableIndentation?.Width?.Value ?? 0) : 0;
+
+        // A negative indent hangs the table into the left margin, which widens the room it has.
+        var layout = TableLayout.Measure(table, rows, availableWidth, Math.Max(0, -indent));
         var target = new Table();
         target.ColumnWidths.AddRange(layout.ScaledWidths);
 
-        var tblPr = table.GetFirstChild<W.TableProperties>();
         ApplyTableBorders(target, WordHelpers.ResolveTableBorders(ctx.MainPart, tblPr));
         var margins = ApplyCellMargins(target, ctx, tblPr);
-        if (topLevel) ApplyTableIndent(target, tblPr, layout, availableWidth);
+        if (topLevel) ApplyTableIndent(target, tblPr, indent, layout, availableWidth);
 
         var firstRowStyle = topLevel
             ? WordHelpers.GetTableStyleConditionalFormatting(ctx.MainPart, tblPr, W.TableStyleOverrideValues.FirstRow)
@@ -162,7 +168,7 @@ internal static class WordTableRenderer
             return width;
         }
 
-        public static TableLayout Measure(W.Table table, List<W.TableRow> rows, double availableWidth)
+        public static TableLayout Measure(W.Table table, List<W.TableRow> rows, double availableWidth, double overhang)
         {
             var columnCount = rows
                 .Select(row => row.Elements<W.TableCell>()
@@ -183,7 +189,8 @@ internal static class WordTableRenderer
             var total = widths.Sum();
             var target = WordHelpers.GetTableWidth(table.GetFirstChild<W.TableProperties>(), availableWidth);
             if (target is > 0 && total > 0) total = Rescale(widths, target.Value / total);
-            if (availableWidth > 0 && total > availableWidth) Rescale(widths, availableWidth / total);
+            var limit = availableWidth + overhang;
+            if (availableWidth > 0 && total > limit) Rescale(widths, limit / total);
 
             return new TableLayout { ScaledWidths = widths };
         }
@@ -272,20 +279,26 @@ internal static class WordTableRenderer
 
         foreach (var source in paragraphs)
         {
-            var target = ctx.Prepare(cell.AddParagraph());
-            var format = WordHelpers.GetParagraphFormatting(source.ParagraphProperties);
+            cell.Blocks.AddRange(WordTextBoxRenderer.Render(ctx, source));
 
-            target.Alignment = format.Bidi ? WordDocumentBuilder.MirrorForRightToLeft(format.Alignment) : format.Alignment;
-            target.RightToLeft = format.Bidi;
-            if (format.LeftIndent > 0) target.LeftIndent = format.LeftIndent;
-            if (format.RightIndent > 0) target.RightIndent = format.RightIndent;
-            if (format.FirstLineIndent != 0) target.FirstLineIndent = format.FirstLineIndent;
+            var target = ctx.Prepare(cell.AddParagraph());
+            var effective = WordDocumentBuilder.ResolveParagraphFormat(ctx, source);
+            target.Alignment = effective.Alignment;
+            target.RightToLeft = effective.RightToLeft;
+            if (effective.LeftIndent > 0) target.LeftIndent = effective.LeftIndent;
+            if (effective.RightIndent > 0) target.RightIndent = effective.RightIndent;
+            if (effective.FirstLineIndent != 0) target.FirstLineIndent = effective.FirstLineIndent;
+
+            // Spacing is taken from the paragraph alone: a table style usually resets what the
+            // paragraph style would add, and table styles' paragraph properties are not read.
+            var format = WordHelpers.GetParagraphFormatting(source.ParagraphProperties);
             if (format.SpacingBefore > 0)
                 target.SpaceBefore = Math.Min(format.SpacingBefore, LayoutDefaults.TableCellSpacingCapPoints);
             if (format.SpacingAfter > 0)
                 target.SpaceAfter = Math.Min(format.SpacingAfter, LayoutDefaults.TableCellSpacingCapPoints);
 
             WordContentRenderer.Render(ctx, source, source, target, options);
+            WordDocumentBuilder.ApplyParagraphMark(ctx, source, target);
         }
     }
 
@@ -336,9 +349,9 @@ internal static class WordTableRenderer
         return margins;
     }
 
-    static void ApplyTableIndent(Table table, W.TableProperties? tblPr, TableLayout layout, double contentWidth)
+    static void ApplyTableIndent(Table table, W.TableProperties? tblPr, double indent, TableLayout layout,
+        double contentWidth)
     {
-        var indent = Units.TwipsToPoints(tblPr?.TableIndentation?.Width?.Value ?? 0);
         var justification = tblPr?.TableJustification?.Val?.Value;
         var slack = contentWidth - layout.TotalWidth;
 
@@ -348,7 +361,7 @@ internal static class WordTableRenderer
             else if (justification == W.TableRowAlignmentValues.Right) indent = slack;
         }
 
-        if (indent > 0) table.LeftIndent = indent;
+        table.LeftIndent = indent;
     }
 
     static void ApplyTableBorders(Table table, W.TableBorders? borders)

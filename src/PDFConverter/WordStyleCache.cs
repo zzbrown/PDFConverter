@@ -36,9 +36,15 @@ internal sealed class WordStyleCache
         foreach (var style in styles.Elements<W.Style>())
         {
             var id = style.StyleId?.Value;
-            if (!string.IsNullOrEmpty(id)) _stylesById.TryAdd(id, style);
+            if (string.IsNullOrEmpty(id)) continue;
+            _stylesById.TryAdd(id, style);
+            if (style.Type?.Value == W.StyleValues.Paragraph && style.Default?.Value == true)
+                DefaultParagraphStyleId ??= id;
         }
     }
+
+    /// <summary>The style Word applies to a paragraph that names none, normally "Normal".</summary>
+    public string? DefaultParagraphStyleId { get; }
 
     public static WordStyleCache For(MainDocumentPart mainPart) =>
         s_caches.GetValue(mainPart, part => new WordStyleCache(part));

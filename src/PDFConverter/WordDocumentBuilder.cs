@@ -99,7 +99,8 @@ internal static class WordDocumentBuilder
             if (ctx.MainPart.GetPartById(id) is not HeaderPart { Header: not null } part) continue;
 
             var container = Container(section, reference.Type?.InnerText, isHeader: true);
-            RenderHeaderPart(ctx, section, part.Header, container);
+            var reserved = RenderHeaderFooter(ctx, section, part.Header, container);
+            ReserveHeaderSpace(section, reserved);
         }
     }
 
@@ -112,8 +113,7 @@ internal static class WordDocumentBuilder
             if (ctx.MainPart.GetPartById(id) is not FooterPart { Footer: not null } part) continue;
 
             var container = Container(section, reference.Type?.InnerText, isHeader: false);
-            foreach (var paragraph in part.Footer.Elements<W.Paragraph>())
-                RenderHeaderFooterParagraph(ctx, paragraph, container);
+            RenderHeaderFooter(ctx, section, part.Footer, container);
         }
     }
 
@@ -132,27 +132,59 @@ internal static class WordDocumentBuilder
         return isHeader ? section.PrimaryHeader : section.PrimaryFooter;
     }
 
-    static void RenderHeaderPart(WordRenderContext ctx, Section section, W.Header header, HeaderFooter container)
+    /// <summary>Renders a header or footer part and returns the height its pictures need kept clear of the body.</summary>
+    static double RenderHeaderFooter(WordRenderContext ctx, Section section, OpenXmlElement part, HeaderFooter container)
     {
-        var pageWidth = section.PageWidth;
-        var pageHeight = section.PageHeight;
-        double tallestImage = 0;
-
-        bool IsArt(WordImage image) => IsPageArt(image, pageWidth, pageHeight);
-
-        foreach (var paragraph in header.Elements<W.Paragraph>())
+        double reserved = 0;
+        foreach (var element in Flatten(part))
         {
-            foreach (var image in ctx.ImagesIn(paragraph))
+            if (element is W.Table table)
             {
-                if (IsArt(image)) CollectBackground(ctx, section, image);
-                else tallestImage = Math.Max(tallestImage, image.HeightPoints);
+                if (WordTableRenderer.BuildTable(ctx, table, section.ContentWidth) is { } built)
+                    container.Blocks.Add(built);
             }
-
-            RenderHeaderFooterParagraph(ctx, paragraph, container,
-                new InlineOptions(MaxImageWidthPoints: pageWidth, SkipImage: IsArt));
+            else if (element is W.Paragraph paragraph)
+            {
+                reserved = Math.Max(reserved, RenderHeaderFooterParagraph(ctx, section, paragraph, container));
+            }
         }
+        return reserved;
+    }
 
-        ReserveHeaderSpace(section, tallestImage);
+    static double RenderHeaderFooterParagraph(WordRenderContext ctx, Section section, W.Paragraph source,
+        HeaderFooter container)
+    {
+        double reserved = 0;
+        bool IsArt(WordImage image) => IsPageArt(image, section.PageWidth, section.PageHeight);
+
+        foreach (var image in ctx.ImagesIn(source))
+        {
+            var isArt = IsArt(image);
+            if (image.IsPositionedAnchor)
+            {
+                if (FloatingImage(ctx, image, behindText: isArt) is { } floating) container.Blocks.Add(floating);
+                if (!isArt && image.WrapKind != "wrapNone") reserved = Math.Max(reserved, image.HeightPoints);
+            }
+            else if (isArt)
+            {
+                CollectBackground(ctx, section, image);
+            }
+            else
+            {
+                reserved = Math.Max(reserved, image.HeightPoints);
+            }
+        }
+        container.Blocks.AddRange(WordTextBoxRenderer.Render(ctx, source));
+
+        var target = ctx.Prepare(new Paragraph());
+        container.Blocks.Add(target);
+        ApplyParagraphFormat(target, ResolveParagraphFormat(ctx, source));
+
+        WordContentRenderer.Render(ctx, source, source, target,
+            new InlineOptions(MaxImageWidthPoints: section.PageWidth,
+                SkipImage: image => image.IsPositionedAnchor || IsArt(image)));
+        ApplyParagraphMark(ctx, source, target);
+        return reserved;
     }
 
     // A header picture sitting behind the text, or covering most of the page, is page art rather
@@ -191,20 +223,7 @@ internal static class WordDocumentBuilder
         if (section.TopMargin < needed) section.TopMargin = needed;
     }
 
-    static void RenderHeaderFooterParagraph(WordRenderContext ctx, W.Paragraph source,
-        HeaderFooter container, InlineOptions options = default)
-    {
-        var format = WordHelpers.GetParagraphFormatting(source.ParagraphProperties);
-        var target = ctx.Prepare(new Paragraph());
-        container.Blocks.Add(target);
-        target.Alignment = format.Alignment;
-        if (format.SpacingBefore > 0) target.SpaceBefore = format.SpacingBefore;
-        if (format.SpacingAfter > 0) target.SpaceAfter = format.SpacingAfter;
-
-        WordContentRenderer.Render(ctx, source, source, target, options);
-    }
-
-    static IEnumerable<OpenXmlElement> Flatten(OpenXmlElement container)
+    internal static IEnumerable<OpenXmlElement> Flatten(OpenXmlElement container)
     {
         foreach (var element in container.Elements())
         {
@@ -226,12 +245,17 @@ internal static class WordDocumentBuilder
 
         foreach (var image in ctx.ImagesIn(source))
         {
-            if (image.IsPositionedAnchor) AddFloatingImage(ctx, section, image);
+            if (image.IsPositionedAnchor)
+            {
+                if (FloatingImage(ctx, image) is { } floating) section.Blocks.Add(floating);
+            }
             else if (image.IsBackground) CollectBackground(ctx, section, image);
         }
 
         foreach (var line in WordLineExtractor.Extract(source))
             AddFloatingLine(section, line);
+
+        section.Blocks.AddRange(WordTextBoxRenderer.Render(ctx, source));
 
         var target = ctx.Prepare(section.AddParagraph());
         ApplyParagraphFormat(target, format);
@@ -248,18 +272,31 @@ internal static class WordDocumentBuilder
             .ToList();
         if (pictures.Count > 0) VmlTextBoxRenderer.Render(ctx, pictures!, section);
 
-        // An empty paragraph is as tall as its mark, which carries the size of the surrounding text.
-        if (target.IsEmpty) target.DefaultStyle = target.DefaultStyle with { Size = format.FontSize };
+        ApplyParagraphMark(ctx, source, target);
     }
 
-    static RelativeVertical VerticalAnchor(string? relativeFrom) => relativeFrom?.ToLowerInvariant() switch
+    /// <summary>
+    /// An empty paragraph is as tall as its mark, which carries the font of the surrounding text.
+    /// </summary>
+    internal static void ApplyParagraphMark(WordRenderContext ctx, W.Paragraph source, Paragraph target)
+    {
+        if (!target.IsEmpty) return;
+        var mark = WordHelpers.ResolveParagraphMarkFormatting(ctx.MainPart, source);
+        target.DefaultStyle = target.DefaultStyle with
+        {
+            FontFamily = mark.FontFamily ?? target.DefaultStyle.FontFamily,
+            Size = mark.Size ?? target.DefaultStyle.Size,
+        };
+    }
+
+    internal static RelativeVertical VerticalAnchor(string? relativeFrom) => relativeFrom?.ToLowerInvariant() switch
     {
         "page" => RelativeVertical.Page,
         "margin" => RelativeVertical.Margin,
         _ => RelativeVertical.Paragraph,
     };
 
-    static RelativeHorizontal HorizontalAnchor(string? relativeFrom) =>
+    internal static RelativeHorizontal HorizontalAnchor(string? relativeFrom) =>
         relativeFrom?.ToLowerInvariant() == "page" ? RelativeHorizontal.Page : RelativeHorizontal.Margin;
 
     static void AddFloatingLine(Section section, WordLine line)
@@ -276,15 +313,15 @@ internal static class WordDocumentBuilder
         });
     }
 
-    static void AddFloatingImage(WordRenderContext ctx, Section section, WordImage info)
+    static FloatingBlock? FloatingImage(WordRenderContext ctx, WordImage info, bool behindText = false)
     {
         var image = ctx.MaterializeImage(info);
-        if (image == null) return;
+        if (image == null) return null;
 
         var width = info.WidthPoints;
         var height = WordContentRenderer.ScaledHeight(info, width) ?? image.HeightFor(width);
 
-        section.Blocks.Add(new FloatingBlock
+        return new FloatingBlock
         {
             Image = image,
             Url = info.HyperlinkUrl,
@@ -295,18 +332,19 @@ internal static class WordDocumentBuilder
             RelativeHorizontal = HorizontalAnchor(info.HorizontalRelativeFrom),
             RelativeVertical = VerticalAnchor(info.VerticalRelativeFrom),
             ReservesSpace = info.WrapKind == "wrapTopAndBottom",
-            WrapSide = WrapSideOf(info),
+            WrapSide = WrapSideOf(info.WrapKind, info.WrapText),
             DistanceTop = info.DistanceTop,
             DistanceBottom = info.DistanceBottom,
             DistanceLeft = info.DistanceLeft,
             DistanceRight = info.DistanceRight,
-        });
+            BehindText = behindText,
+        };
     }
 
-    static WrapSide WrapSideOf(WordImage info)
+    internal static WrapSide WrapSideOf(string? wrapKind, string? wrapText)
     {
-        if (info.WrapKind is not ("wrapSquare" or "wrapTight" or "wrapThrough")) return WrapSide.None;
-        return info.WrapText?.ToLowerInvariant() switch
+        if (wrapKind is not ("wrapSquare" or "wrapTight" or "wrapThrough")) return WrapSide.None;
+        return wrapText?.ToLowerInvariant() switch
         {
             "left" => WrapSide.Left,
             "right" => WrapSide.Right,
@@ -325,7 +363,7 @@ internal static class WordDocumentBuilder
         return ctx.Numbering.NextLabel(numId.Value.ToString(), level);
     }
 
-    readonly record struct EffectiveParagraphFormat(
+    internal readonly record struct EffectiveParagraphFormat(
         ParagraphAlignment Alignment,
         double LeftIndent,
         double RightIndent,
@@ -336,7 +374,6 @@ internal static class WordDocumentBuilder
         string? LineRule,
         bool PageBreakBefore,
         string? ShadingColor,
-        double FontSize,
         W.Tabs? Tabs,
         BorderInfo? Borders,
         bool KeepNext,
@@ -344,7 +381,7 @@ internal static class WordDocumentBuilder
         bool WidowControl,
         bool RightToLeft);
 
-    static EffectiveParagraphFormat ResolveParagraphFormat(WordRenderContext ctx, W.Paragraph source)
+    internal static EffectiveParagraphFormat ResolveParagraphFormat(WordRenderContext ctx, W.Paragraph source)
     {
         var pPr = source.ParagraphProperties;
         var styleId = pPr?.ParagraphStyleId?.Val?.Value;
@@ -393,7 +430,6 @@ internal static class WordDocumentBuilder
             spaceBefore, spaceAfter, lineSpacing, lineRule,
             direct.PageBreakBefore || style.PageBreakBefore,
             direct.ShadingColor ?? style.ShadingColor,
-            ResolveFontSize(ctx, source, styleId),
             pPr?.GetFirstChild<W.Tabs>(),
             direct.Borders ?? style.Borders,
             direct.KeepNext ?? style.KeepNext ?? false,
@@ -410,31 +446,7 @@ internal static class WordDocumentBuilder
         _ => alignment,
     };
 
-    static double ResolveFontSize(WordRenderContext ctx, W.Paragraph source, string? styleId)
-    {
-        double largest = 0;
-        foreach (var run in source.Elements<W.Run>())
-        {
-            var size = WordHelpers.ResolveRunFormatting(ctx.MainPart, run, source).Size;
-            if (size.HasValue && size.Value > largest) largest = size.Value;
-        }
-        if (largest > 0) return largest;
-
-        var candidates = new[]
-        {
-            source.ParagraphProperties?.ParagraphMarkRunProperties?
-                .GetFirstChild<W.FontSize>()?.Val?.Value,
-            WordHelpers.GetStyleRunProperties(ctx.MainPart, styleId ?? string.Empty)?.FontSize?.Val?.Value,
-            WordHelpers.GetStyleRunProperties(ctx.MainPart, "Normal")?.FontSize?.Val?.Value,
-            ctx.Styles.DocDefaultsRunProperties?.FontSize?.Val?.Value,
-        };
-        foreach (var candidate in candidates)
-            if (Units.HalfPointsToPoints(candidate) is { } size) return size;
-
-        return LayoutDefaults.FontSizePoints;
-    }
-
-    static void ApplyParagraphFormat(Paragraph target, EffectiveParagraphFormat format)
+    internal static void ApplyParagraphFormat(Paragraph target, EffectiveParagraphFormat format)
     {
         target.Alignment = format.Alignment;
         if (format.LeftIndent > 0) target.LeftIndent = format.LeftIndent;
@@ -465,7 +477,7 @@ internal static class WordDocumentBuilder
         target.TabStops = [];
         foreach (var tab in format.Tabs.Elements<W.TabStop>())
         {
-            if (tab.Position?.HasValue != true) continue;
+            if (tab.Position?.HasValue != true || tab.Val?.Value == W.TabStopValues.Clear) continue;
             var alignment =
                 tab.Val?.Value == W.TabStopValues.Center ? TabAlignment.Center :
                 tab.Val?.Value == W.TabStopValues.Right ? TabAlignment.Right :

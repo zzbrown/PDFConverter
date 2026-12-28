@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- DOCX: DrawingML text boxes are rendered in the body, table cells, headers and footers, with their position, insets, solid fill and outline
+- DOCX: tables in headers and footers are rendered
+
+### Fixed
+- DOCX: an anchored header or footer picture is drawn at its own offset; one behind the text used to be drawn at the top left corner of every page
+- DOCX: header and footer content inside content controls (such as Word's page number gallery) was dropped
+- DOCX: a header taller than the top margin, or a footer taller than the bottom margin, overlapped the body
+- DOCX: paragraphs in table cells, headers and footers ignored the alignment and indents of their paragraph style
+- DOCX: a paragraph without a style ignored the font and size of the default paragraph style
+- DOCX: a negative table indent was ignored and the table shrunk to the text width
+
 ## [0.4.0] - 2026-12-27
 
 ### Added
